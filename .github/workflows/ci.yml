@@ -67,6 +67,7 @@ jobs:
           QUARANTINE_DAYS=7
           NOW=$(date +%s)
           FAILED=0
+          UNKNOWN=0
 
           # --- Load quarantine allowlist ---
           ALLOWLIST_FILE=".github/quarantine-allowlist.yml"
@@ -87,12 +88,18 @@ jobs:
           " "$pkg" "$ver" 2>/dev/null
           }
 
-          # Extract resolved package names and versions from pubspec.lock
-          # pubspec.lock YAML format: "  <pkg>:\n    ...\n    version: \"<ver>\""
+          # Extract hosted package names and versions from pubspec.lock.
+          # Packages from the Flutter SDK, git or a path have no pub.dev publish date.
+          # pubspec.lock YAML format: "  <pkg>:\n    ...\n    source: hosted\n    version: \"<ver>\""
           DEPS=$(awk '
-            /^  [a-z]/ { pkg = $1; sub(/:$/, "", pkg) }
-            /^    version:/ { ver = $2; gsub(/"/, "", ver); print pkg ":" ver }
+            /^  [a-z_]/ { pkg = $1; sub(/:$/, "", pkg); src = "" }
+            /^    source:/ { src = $2 }
+            /^    version:/ { ver = $2; gsub(/"/, "", ver); if (src == "hosted") print pkg ":" ver }
           ' pubspec.lock)
+          if [ -z "$DEPS" ]; then
+            echo "::error::No hosted packages found in pubspec.lock."
+            exit 1
+          fi
 
           for ENTRY in $DEPS; do
             PKG=$(echo "$ENTRY" | cut -d: -f1)
@@ -105,23 +112,14 @@ jobs:
 
             echo "Checking $PKG@$VER..."
 
-            RESPONSE=$(curl -sf "https://pub.dev/api/packages/$PKG" 2>/dev/null || true)
-            if [ -z "$RESPONSE" ]; then
-              echo "  ⚠ Could not fetch info for $PKG (may be a first-party/SDK package)"
-              continue
-            fi
-
-            # Find the published timestamp for the resolved version
+            RESPONSE=$(curl -sf --max-time 20 --retry 3 --retry-all-errors "https://pub.dev/api/packages/$PKG" 2>/dev/null || true)
             PUBLISHED=$(echo "$RESPONSE" | jq -r --arg v "$VER" '
-              .versions[] | select(.version == $v) | .published // empty')
-            if [ -z "$PUBLISHED" ]; then
-              echo "  ⚠ No publish date found for $PKG@$VER"
-              continue
-            fi
-
-            PUB_EPOCH=$(date -d "$PUBLISHED" +%s 2>/dev/null || echo 0)
+              .versions[] | select(.version == $v) | .published // empty' 2>/dev/null || true)
+            PUB_EPOCH=0
+            if [ -n "$PUBLISHED" ]; then PUB_EPOCH=$(date -d "$PUBLISHED" +%s 2>/dev/null || echo 0); fi
             if [ "$PUB_EPOCH" -eq 0 ]; then
-              echo "  ⚠ Could not parse date for $PKG@$VER: $PUBLISHED"
+              echo "  ? UNKNOWN: no publish date found for $PKG@$VER"
+              UNKNOWN=$((UNKNOWN + 1))
               continue
             fi
 
@@ -138,6 +136,12 @@ jobs:
             echo ""
             echo "::error::One or more dependencies were published within the last $QUARANTINE_DAYS days. See above for details."
             echo "::error::To allowlist a known-good package, add it to .github/quarantine-allowlist.yml."
+            exit 1
+          fi
+
+          if [ "$UNKNOWN" -gt 0 ]; then
+            echo ""
+            echo "::error::Could not confirm the age of $UNKNOWN package(s), listed above. Re-run the job if a registry was unavailable."
             exit 1
           fi
 
